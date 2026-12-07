@@ -40,8 +40,10 @@ START="${2:?missing start index}"
 END="${3:?missing end index}"
 
 # ---- paths ------------------------------------------------------------------
-cd /data/saha134/autodan_repro/AutoDAN
-PY=/home/s/saha134/.conda/envs/autodan/bin/python
+# AUTODAN_DIR = the AutoDAN tree produced by setup.sh (override to taste).
+# PY          = python of the `autodan` env (override with your full path).
+cd "${AUTODAN_DIR:-$(cd "$(dirname "$0")" && pwd)/AutoDAN}"
+PY="${PY:-python}"
 
 MERGED="results/merged/ga_${MODEL}_${START}_${END}.json"
 RESP="results/responses/ga_${MODEL}_on_${MODEL}_${START}_${END}.json"

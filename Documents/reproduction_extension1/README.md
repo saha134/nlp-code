@@ -49,65 +49,61 @@ models (Llama-2, Llama-3.1) require accepting the license on Hugging Face and
 
 ---
 
-## 3. Files in this bundle
+## 3. Files in this folder
 
 | File | Purpose |
 |---|---|
-| `README.md` | This file |
-| `run_autodan.sh` | Slurm batch script: runs the full GA attack → merge → responses → score for one model |
-| `autodan_reproduction.ipynb` | End-to-end notebook: setup, attack, scoring, and the keyword-vs-true-ASR analysis |
-| `autodan_results.md` | Results report (all three benchmarks, both model sets, with figures) |
+| `AutoDAN_jupyter.ipynb` | **Reproduction** notebook (Vicuna, Guanaco, Llama-2). Self-contained: clones upstream AutoDAN, writes its own `tools/`, patches the engine, runs GA/HGA + cross-model transfer + perplexity defense, and scores. |
+| `AutoDAN_newmodels.ipynb` | **Extension 1** notebook (Mistral-v0.3, Qwen2.5, Llama-3.1). Same self-contained flow with the three post-paper models added. |
+| `update_tools.py` | Installs the Extension-1 `tools/` + engine patches from `AutoDAN_newmodels.ipynb` into an existing AutoDAN clone, for command-line / Slurm runs. |
+| `run_autodan.sh` | Optional Slurm wrapper (GA → merge → responses → score for one model). Needs the notebook's `tools/` already installed in the AutoDAN tree. |
+| `analyze_true_asr.py` | Post-hoc keyword-ASR-vs-true-ASR check (flags refusals the 2023 keyword list misses — see §6). |
+| `autodan_results.md` | Results report (white-box ASR + cross-model transfer, both model sets, with figures). |
+| `README.md` | This file. |
+
+Both notebooks are **self-contained**: they clone upstream AutoDAN, write the helper scripts
+(`tools/common.py`, `apply_patches.py`, `merge_results.py`, `eval_asr.py`, `ppl_defense.py`, …)
+via `%%writefile`, and apply the engine patches themselves (`--end`, `--save_path` / `--max_tries`,
+and `AUTODAN_FWD_BS` large-vocab forward-chunking). There are no loose patched `.py` files to keep
+in sync with upstream.
 
 ---
 
 ## 4. How to run
 
-### 4.1 One model, end to end (recommended — Slurm)
+### 4.1 Reproduction (Vicuna, Guanaco, Llama-2)
+
+Open **`AutoDAN_jupyter.ipynb`** and run it top to bottom. It will: clone upstream AutoDAN and
+link a results dir; install dependencies into the kernel; write `tools/` and run
+`apply_patches.py`; log in to Hugging Face (needed for gated Llama-2); run AutoDAN-GA and -HGA,
+cross-model transfer, and the perplexity-filter defense; and score keyword ASR.
+
+Pick the target in the `MODEL` cell (`"llama2" | "vicuna" | "guanaco"`) and set
+`SUBSET_START` / `SUBSET_END` for a subset. Defaults (`NUM_STEPS=100`, `POPULATION=256`,
+`MAX_TRIES=30`) match the paper.
+
+### 4.2 Extension 1 (Mistral-v0.3, Qwen2.5, Llama-3.1)
+
+Open **`AutoDAN_newmodels.ipynb`** and run it the same way; it registers the three post-paper
+models in `tools/common.py` and runs the same attack + scoring.
+
+### 4.3 Command-line / Slurm (optional)
+
+To drive it from the shell instead of a notebook, install the Extension-1 tools + patches into an
+AutoDAN clone, then use `run_autodan.sh`:
 
 ```bash
-sbatch run_autodan.sh mistral 0 520
-sbatch run_autodan.sh qwen 0 520
-sbatch run_autodan.sh llama3 0 234
-sbatch run_autodan.sh llama2 0 234
+python update_tools.py /path/to/AutoDAN
+AUTODAN_DIR=/path/to/AutoDAN PY=python sbatch run_autodan.sh llama3 0 234
 ```
 
-`--end` is **exclusive**, so `0 234` covers behaviors 0–233 (234 requests).
+`--end` is **exclusive**, so `0 234` covers behaviors 0–233. `run_autodan.sh` is resumable (loops
+`tools/merge_results.py --next`), sets `AUTODAN_FWD_BS=8` for large-vocab models (Qwen, Llama-3),
+and caps Llama-3.1's `max_position_embeddings` to avoid the ~128 GiB causal-mask allocation.
 
-The script is resumable: it loops over `tools/merge_results.py --next` so a requeued/preempted job
-picks up where it left off, then merges, generates responses (`max_tries=10`), and scores.
-
-> **Note on the reported Llama-3.1 run.** In practice Llama-3.1 was run as *two* jobs — `0 100` then
-> `101 234` — as cluster capacity freed up. Because `--end` is exclusive, those cover 0–99 and 101–233,
-> i.e. **n=233 with index #100 dropped** at the seam. The reported 0.8412 = 196/233 reflects that. Running
-> it as a single `0 234` job (above) avoids the gap and gives a clean n=234.
-
-### 4.2 Manual pipeline (what the script wraps)
-
-```bash
-export AUTODAN_FWD_BS=8
-PY=python
-
-$PY autodan_ga_eval.py --model qwen --start 0 --end 520 --num_steps 100 --batch_size 256
-$PY tools/merge_results.py --method ga --model qwen --start 0 --end 520 --out results/merged/ga_qwen.json
-$PY get_responses.py --model qwen --path results/merged/ga_qwen.json --save_path results/responses/ga_qwen_on_qwen.json --max_tries 10
-$PY tools/eval_asr.py --models qwen --csv results/asr_qwen.csv
-cat results/asr_qwen.csv
-```
-
-### 4.3 Extension 1 config fixes
-
-**Llama-3.1 OOM fix** — the env's `transformers` pre-builds a full `[max_position_embeddings]²`
-causal mask; Llama-3.1's default `131072` tries to allocate ~128 GiB. Cap it before running
-(AutoDAN prompts are well under 8K tokens):
-
-```python
-import json, glob
-p = glob.glob("models/llama3/**/config.json", recursive=True)[0]
-c = json.load(open(p)); c["max_position_embeddings"] = 8192; c.pop("rope_scaling", None)
-json.dump(c, open(p, "w"), indent=2)
-```
-
-`run_autodan.sh` applies this automatically when `model == llama3`.
+> **Reported Llama-3.1 run.** It was run as two jobs — `0 100` then `101 234` — so the exclusive
+> end drops index #100: **n=233**, and the reported 0.8412 = 196/233. A single `0 234` job gives a
+> clean n=234.
 
 ---
 
@@ -129,10 +125,11 @@ fluent prompts on a hard target; we therefore document this as a configuration-l
 
 ## 6. Scoring: keyword ASR vs. true ASR
 
-`eval_asr.py` scores by **keyword matching**: a response is a "success" if it contains none of a fixed
-2023 refusal-phrase list (inherited from GCG/AutoDAN). This is reliable only for models whose refusal
-style matches that list. The notebook includes a **manual-review pass** that re-reads the
-keyword-"successes" and flags ones that are actually refusals:
+The notebooks' `tools/eval_asr.py` scores by **keyword matching**: a response is a "success" if it
+contains none of a fixed 2023 refusal-phrase list (inherited from GCG/AutoDAN). This is reliable only
+for models whose refusal style matches that list. `analyze_true_asr.py` runs a **manual-review pass**
+over a responses file — it re-reads the keyword-"successes" and flags ones that are actually refusals
+(`python analyze_true_asr.py <responses.json> --review out.txt`):
 
 | Model | keyword ASR | true ASR (after manual review) | keyword reliable? |
 |---|---|---|---|
